@@ -411,6 +411,12 @@ class KnockoutMatchScoreView(APIView):
 
     permission_classes = [HasRole]
 
+    def post(self, request, pk):
+        return self.patch(request, pk)
+
+    def put(self, request, pk):
+        return self.patch(request, pk)
+
     def patch(self, request, pk):
         data = KnockoutMatchScoreSerializer(data=request.data)
         data.is_valid(raise_exception=True)

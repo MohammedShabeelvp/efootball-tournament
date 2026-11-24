@@ -4,10 +4,10 @@ ORGANIZER_GROUP = "Organizer"
 
 
 def role_of(user):
-    """'admin' (superuser), 'organizer' (member of the Organizer group) or None."""
+    """'admin' (superuser/staff), 'organizer' (member of the Organizer group) or None."""
     if not user or not user.is_authenticated:
         return None
-    if user.is_superuser:
+    if user.is_superuser or user.is_staff:
         return "admin"
     if user.groups.filter(name=ORGANIZER_GROUP).exists():
         return "organizer"

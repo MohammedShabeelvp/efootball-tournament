@@ -8,8 +8,8 @@ from django.test import TestCase, override_settings
 from PIL import Image
 from rest_framework.test import APIClient
 
-from .models import Match, Team, Tournament, Season
-from .services import compute_standings, generate_fixtures, round_robin_pairs
+from .models import Match, Season, Team, Tournament, KnockoutStage, KnockoutTie, KnockoutMatch
+from .services import compute_standings, generate_fixtures, round_robin_pairs, setup_knockout
 
 
 class FixtureTests(TestCase):
@@ -36,14 +36,17 @@ class FixtureTests(TestCase):
 class StandingsTests(TestCase):
     def setUp(self):
         self.t = Tournament.objects.create(name="Cup")
-        self.a, self.b, self.c = (Team.objects.create(tournament=self.t, player_name=n, club_name=n)
-                                  for n in "ABC")
+        self.season = Season.objects.create(tournament=self.t, number=1)
+        self.a = Team.objects.create(tournament=self.t, player_name="A", club_name="A")
+        self.b = Team.objects.create(tournament=self.t, player_name="B", club_name="B")
+        self.c = Team.objects.create(tournament=self.t, player_name="C", club_name="C")
+        self.season.teams.add(self.a, self.b, self.c)
 
     def test_table_and_ordering(self):
-        Match.objects.create(tournament=self.t, round=1, home=self.a, away=self.b, home_goals=3, away_goals=0)
-        Match.objects.create(tournament=self.t, round=2, home=self.b, away=self.c, home_goals=1, away_goals=1)
-        Match.objects.create(tournament=self.t, round=3, home=self.c, away=self.a)  # unplayed
-        rows = compute_standings(self.t)
+        Match.objects.create(season=self.season, round=1, home=self.a, away=self.b, home_goals=3, away_goals=0)
+        Match.objects.create(season=self.season, round=2, home=self.b, away=self.c, home_goals=1, away_goals=1)
+        Match.objects.create(season=self.season, round=3, home=self.c, away=self.a)  # unplayed
+        rows = compute_standings(self.season)
         self.assertEqual([r["player_name"] for r in rows], ["A", "C", "B"])
         self.assertEqual(rows[0]["points"], 3)
         self.assertEqual(rows[0]["gd"], 3)
@@ -51,9 +54,9 @@ class StandingsTests(TestCase):
         self.assertEqual(rows[2]["gd"], -3)
 
     def test_generate_refuses_twice(self):
-        generate_fixtures(self.t)
+        generate_fixtures(self.season)
         with self.assertRaises(ValueError):
-            generate_fixtures(self.t)
+            generate_fixtures(self.season)
 
 
 def png(name="a.png"):
@@ -67,12 +70,15 @@ class ApiTests(TestCase):
     def setUp(self):
         User = get_user_model()
         self.admin = User.objects.create_superuser("admin", password="pw-Admin-123")
+        self.staff_user = User.objects.create_user("staff_user", password="pw-Staff-123", is_staff=True)
         self.org = User.objects.create_user("org", password="pw-Org-12345")
         self.org.groups.add(Group.objects.get_or_create(name="Organizer")[0])
         self.nobody = User.objects.create_user("nobody", password="pw-None-1234")
         self.t = Tournament.objects.create(name="Cup")
+        self.season = Season.objects.create(tournament=self.t, number=1)
         for n in "ABCD":
-            Team.objects.create(tournament=self.t, player_name=n, club_name=n)
+            team = Team.objects.create(tournament=self.t, player_name=n, club_name=n)
+            self.season.teams.add(team)
         self.c = APIClient()
 
     def as_(self, user):
@@ -81,14 +87,14 @@ class ApiTests(TestCase):
 
     # --- public reads ---
     def test_public_reads(self):
-        generate_fixtures(self.t)
+        generate_fixtures(self.season)
         self.assertEqual(self.c.get("/api/tournaments/").status_code, 200)
-        self.assertEqual(len(self.c.get(f"/api/tournaments/{self.t.id}/standings/").json()), 4)
-        self.assertEqual(len(self.c.get(f"/api/tournaments/{self.t.id}/fixtures/?round=1").json()), 2)
+        self.assertEqual(len(self.c.get(f"/api/seasons/{self.season.id}/standings/").json()), 4)
+        self.assertEqual(len(self.c.get(f"/api/seasons/{self.season.id}/fixtures/?round=1").json()), 2)
 
     def test_team_details_fields(self):
-        generate_fixtures(self.t)
-        m = self.t.matches.first()
+        generate_fixtures(self.season)
+        m = self.season.matches.first()
         m.home_goals, m.away_goals = 2, 1
         m.save()
         d = self.c.get(f"/api/teams/{m.home_id}/").json()
@@ -100,12 +106,17 @@ class ApiTests(TestCase):
 
     def test_career_played_spans_tournaments(self):
         t2 = Tournament.objects.create(name="Cup 2")
+        s2 = Season.objects.create(tournament=t2, number=1)
         a2 = Team.objects.create(tournament=t2, player_name="a", club_name="X")
         b2 = Team.objects.create(tournament=t2, player_name="Z", club_name="Z")
-        Match.objects.create(tournament=t2, round=1, home=a2, away=b2, home_goals=1, away_goals=0)
+        s2.teams.add(a2, b2)
+        Match.objects.create(season=s2, round=1, home=a2, away=b2, home_goals=1, away_goals=0)
+
         a1 = self.t.teams.get(player_name="A")
-        Match.objects.create(tournament=self.t, round=1, home=a1, away=self.t.teams.get(player_name="B"),
-                             home_goals=0, away_goals=0)
+        Match.objects.create(
+            season=self.season, round=1, home=a1, away=self.t.teams.get(player_name="B"),
+            home_goals=0, away_goals=0
+        )
         self.assertEqual(self.c.get(f"/api/teams/{a1.id}/").json()["career_played"], 2)
 
     # --- auth ---
@@ -134,7 +145,7 @@ class ApiTests(TestCase):
         self.assertEqual(self.c.post("/api/tournaments/", {"name": "X"}, format="json").status_code, 401)
         self.as_(self.nobody)
         self.assertEqual(self.c.post("/api/tournaments/", {"name": "X"}, format="json").status_code, 403)
-        url = f"/api/tournaments/{self.t.id}/generate-fixtures/"
+        url = f"/api/seasons/{self.season.id}/generate-fixtures/"
         self.assertEqual(self.c.post(url).status_code, 403)
 
     def test_organizer_creates_tournament_and_team_with_images(self):
@@ -159,16 +170,15 @@ class ApiTests(TestCase):
         self.assertEqual(r.status_code, 400)
 
     def test_team_added_mid_season_is_inactive_and_locked(self):
-        season = Season.objects.create(tournament=self.t, number=1)
         self.as_(self.org)
-        generate_fixtures(season)                     # season is now ongoing
+        generate_fixtures(self.season)                     # season is now ongoing
         r = self.c.post(f"/api/tournaments/{self.t.id}/teams/",
                         {"club_name": "C", "player_name": "Late"}, format="multipart")
         self.assertEqual(r.status_code, 201)
         self.assertFalse(r.json()["is_active"])
         r = self.c.patch(f"/api/teams/{r.json()['id']}/", {"is_active": True}, format="json")
-        self.assertEqual(r.status_code, 400)   
-               # locked until the season ends
+        self.assertEqual(r.status_code, 400)
+
     def test_only_admin_deletes_tournament(self):
         self.as_(self.org)
         self.assertEqual(self.c.delete(f"/api/tournaments/{self.t.id}/").status_code, 403)
@@ -176,8 +186,8 @@ class ApiTests(TestCase):
         self.assertEqual(self.c.delete(f"/api/tournaments/{self.t.id}/").status_code, 204)
 
     def test_score_entry(self):
-        generate_fixtures(self.t)
-        m = self.t.matches.first()
+        generate_fixtures(self.season)
+        m = self.season.matches.first()
         self.assertEqual(self.c.patch(f"/api/matches/{m.id}/", {"home_goals": 1, "away_goals": 0}, format="json").status_code, 401)
         self.as_(self.org)
         r = self.c.patch(f"/api/matches/{m.id}/", {"home_goals": 3, "away_goals": 2}, format="json")
@@ -189,3 +199,130 @@ class ApiTests(TestCase):
         self.assertEqual(clear.json()["status"], "scheduled")
         neg = self.c.patch(f"/api/matches/{m.id}/", {"home_goals": -1, "away_goals": 0}, format="json")
         self.assertEqual(neg.status_code, 400)
+
+
+class KnockoutManualAllocationTests(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.admin = User.objects.create_superuser("admin_ko", password="pw-Admin-123")
+        self.staff = User.objects.create_user("staff_ko", password="pw-Staff-123", is_staff=True)
+        self.org = User.objects.create_user("org_ko", password="pw-Org-12345")
+        self.org.groups.add(Group.objects.get_or_create(name="Organizer")[0])
+        self.nobody = User.objects.create_user("nobody_ko", password="pw-None-1234")
+
+        self.t = Tournament.objects.create(name="Cup KO")
+        self.season = Season.objects.create(tournament=self.t, number=1)
+        self.teams = [
+            Team.objects.create(tournament=self.t, player_name=f"Player_{n}", club_name=f"Club_{n}")
+            for n in range(1, 5)
+        ]
+        self.season.teams.add(*self.teams)
+        generate_fixtures(self.season)
+
+        # Complete all league matches so season can be finished and knockout created
+        for m in self.season.matches.all():
+            m.home_goals, m.away_goals = 1, 0
+            m.save()
+        self.season.status = "finished"
+        self.season.save()
+
+        # Setup 4-team knockout with single leg
+        self.stage = setup_knockout(
+            self.season,
+            qualifying_teams=4,
+            round_legs={"semi_final": 1, "final": 1},
+            third_place_match=False,
+            seeding="manual",
+        )
+        self.c = APIClient()
+
+    def test_manual_allocation_and_score_saving_by_staff_and_organizer(self):
+        # 1. Staff user rearranges the bracket manually: [team 3, team 0, team 2, team 1]
+        t_ids = [t.id for t in self.teams]
+        manual_slots = [t_ids[3], t_ids[0], t_ids[2], t_ids[1]]
+
+        self.c.force_authenticate(self.staff)
+        arrange_res = self.c.post(
+            f"/api/seasons/{self.season.id}/knockout/arrange/",
+            {"slots": manual_slots},
+            format="json",
+        )
+        self.assertEqual(arrange_res.status_code, 200, arrange_res.content)
+
+        # Verify round 1 ties have been created with our manual arrangement
+        round_1_ties = KnockoutTie.objects.filter(stage=self.stage, round_type="semi_final").order_by("tie_number")
+        self.assertEqual(len(round_1_ties), 2)
+        self.assertEqual(round_1_ties[0].home_id, t_ids[3])
+        self.assertEqual(round_1_ties[0].away_id, t_ids[0])
+        self.assertEqual(round_1_ties[1].home_id, t_ids[2])
+        self.assertEqual(round_1_ties[1].away_id, t_ids[1])
+
+        # 2. Get the match of the first tie
+        match = round_1_ties[0].matches.first()
+        self.assertIsNotNone(match)
+
+        # 3. Enter score using PATCH by staff user
+        patch_res = self.c.patch(
+            f"/api/knockout/matches/{match.id}/score/",
+            {"home_goals": 2, "away_goals": 1},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200, patch_res.content)
+        match.refresh_from_db()
+        self.assertEqual(match.status, "played")
+        self.assertEqual(match.home_goals, 2)
+        self.assertEqual(match.away_goals, 1)
+
+        # Winner should advance
+        round_1_ties[0].refresh_from_db()
+        self.assertEqual(round_1_ties[0].winner_id, t_ids[3])
+
+        # 4. Enter score for the second semi-final using POST by organizer
+        match2 = round_1_ties[1].matches.first()
+        self.c.force_authenticate(self.org)
+        post_res = self.c.post(
+            f"/api/knockout/matches/{match2.id}/score/",
+            {"home_goals": 0, "away_goals": 3},
+            format="json",
+        )
+        self.assertEqual(post_res.status_code, 200, post_res.content)
+        match2.refresh_from_db()
+        self.assertEqual(match2.status, "played")
+
+        # Winner of tie 2 should be away team (team 1)
+        round_1_ties[1].refresh_from_db()
+        self.assertEqual(round_1_ties[1].winner_id, t_ids[1])
+
+        # The final tie should now have both teams (team 3 vs team 1)
+        final_tie = KnockoutTie.objects.get(stage=self.stage, round_type="final")
+        self.assertEqual(final_tie.home_id, t_ids[3])
+        self.assertEqual(final_tie.away_id, t_ids[1])
+        final_match = final_tie.matches.first()
+        self.assertIsNotNone(final_match)
+
+        # 5. Score final match
+        final_res = self.c.patch(
+            f"/api/knockout/matches/{final_match.id}/score/",
+            {"home_goals": 1, "away_goals": 0},
+            format="json",
+        )
+        self.assertEqual(final_res.status_code, 200)
+
+        # Check stage status is finished and champion is crowned
+        self.stage.refresh_from_db()
+        self.assertEqual(self.stage.status, "finished")
+        self.assertEqual(self.stage.champion_id, t_ids[3])
+
+    def test_unauthenticated_cannot_save_knockout_score(self):
+        match = KnockoutMatch.objects.filter(tie__stage=self.stage).first()
+        # Anonymous
+        self.assertEqual(
+            self.c.patch(f"/api/knockout/matches/{match.id}/score/", {"home_goals": 1, "away_goals": 0}, format="json").status_code,
+            401,
+        )
+        # Non-staff regular user
+        self.c.force_authenticate(self.nobody)
+        self.assertEqual(
+            self.c.patch(f"/api/knockout/matches/{match.id}/score/", {"home_goals": 1, "away_goals": 0}, format="json").status_code,
+            403,
+        )

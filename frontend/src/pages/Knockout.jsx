@@ -451,16 +451,21 @@ function TieCard({ tie, canEdit, onSave }) {
 /** Move teams between first-round places, or draw again. Only until a knockout match is played. */
 function ArrangePanel({ stage, busy, onArrange }) {
   const firstRound = stage.rounds[0]?.ties || [];
-  const start = firstRound.flatMap((t) => [t.home?.id ?? null, t.away?.id ?? null]);
+  const start = useMemo(() => firstRound.flatMap((t) => [t.home?.id ?? null, t.away?.id ?? null]), [firstRound]);
   const [open, setOpen] = useState(stage.seeding === "manual");
   const [slots, setSlots] = useState(start);
+
+  useEffect(() => {
+    setSlots(start);
+  }, [start]);
 
   const teams = stage.entries.map((e) => ({ ...e.team, seed: e.seed }));
   const dirty = slots.some((v, i) => v !== start[i]);
 
   // Choosing a team that is already placed swaps the two places
   function place(index, value) {
-    const id = Number(value);
+    const id = value === "" ? null : Number(value);
+    if (id === null) return;
     setSlots((prev) => {
       const next = [...prev];
       const other = next.indexOf(id);
@@ -477,7 +482,7 @@ function ArrangePanel({ stage, busy, onArrange }) {
           <div className="eyebrow">Team placement · {SEEDING_LABEL[stage.seeding || "table"]}</div>
           <p className="text-sm text-smoke/60">
             {stage.seeding === "manual"
-              ? "You chose manual placement: arrange the teams, then start scoring."
+              ? "You chose manual placement: arrange the teams and save, then start scoring."
               : "You can still move teams around until the first knockout match is played."}
           </p>
         </div>
@@ -486,20 +491,31 @@ function ArrangePanel({ stage, busy, onArrange }) {
 
       {open && (
         <>
+          {dirty && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border border-gold/40 bg-gold/10 p-3 text-xs text-gold">
+              <span>⚠️ <strong>Unsaved bracket changes!</strong> Click <em>Save placement</em> to update match fixtures before scoring.</span>
+              <Btn size="sm" loading={busy} onClick={() => onArrange({ slots })}>Save placement now</Btn>
+            </div>
+          )}
+
           <div className="mt-4 grid gap-3 md:grid-cols-2">
             {firstRound.map((tie, t) => (
               <div key={tie.id} className="border border-smoke/10 p-3">
                 <div className="mb-2 text-[11px] uppercase tracking-[0.16em] text-smoke/45">{tieTitle(tie)}</div>
                 {[0, 1].map((side) => {
                   const index = t * 2 + side;
-                  return start[index] === null ? (
-                    <div key={side} className="py-2 text-sm text-smoke/45">Bye</div>
+                  const isByeSlot = start[index] === null;
+                  return isByeSlot ? (
+                    <div key={side} className="py-2 text-sm text-smoke/45 flex items-center gap-1.5">
+                      <span className="inline-block w-2 h-2 rounded-full bg-smoke/30"></span> Bye (auto-advances)
+                    </div>
                   ) : (
                     <select
                       key={side} className="input mb-2"
                       aria-label={`${tieTitle(tie)} ${side ? "away" : "home"} team`}
                       value={slots[index] ?? ""} onChange={(e) => place(index, e.target.value)}
                     >
+                      {slots[index] == null && <option value="">Select team...</option>}
                       {teams.map((tm) => (
                         <option key={tm.id} value={tm.id}>{tm.club_name} ({tm.player_name}) · seed {tm.seed}</option>
                       ))}
@@ -650,9 +666,14 @@ export default function Knockout() {
 
   // Throws so the leg row can show the error beside its inputs
   async function saveScore(matchId, payload) {
-    await api.setKnockoutScore(matchId, payload);
-    await load(); // winners may have moved into later rounds
-    setNotice({ type: "ok", text: "Score saved." });
+    try {
+      await api.setKnockoutScore(matchId, payload);
+      await load(); // winners may have moved into later rounds
+      setNotice({ type: "ok", text: "Score saved." });
+    } catch (e) {
+      setNotice({ type: "err", text: e.message || "Failed to save score." });
+      throw e;
+    }
   }
 
   let body;

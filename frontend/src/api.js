@@ -242,8 +242,16 @@ export const api = {
     request(`/seasons/${seasonId}/knockout/arrange/`, { method: "POST", body }),
   resetKnockout: (seasonId) =>
     request(`/seasons/${seasonId}/knockout/`, { method: "DELETE" }),
-  setKnockoutScore: (matchId, body) =>
-    request(`/knockout/matches/${matchId}/score/`, { method: "PATCH", body }),
+  setKnockoutScore: async (matchId, body) => {
+    try {
+      return await request(`/knockout/matches/${matchId}/score/`, { method: "PATCH", body });
+    } catch (err) {
+      if (err.status === 405) {
+        return await request(`/knockout/matches/${matchId}/score/`, { method: "POST", body });
+      }
+      throw err;
+    }
+  },
 };
 
 // ----------------------------------

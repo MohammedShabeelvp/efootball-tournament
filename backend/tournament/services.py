@@ -315,7 +315,16 @@ def required_round_types(qualifying_teams, third_place_match=False):
 
 
 def legs_for(stage, round_type):
-    return stage.round_legs[round_type]
+    round_legs = getattr(stage, "round_legs", None)
+    if isinstance(round_legs, str):
+        import json
+        try:
+            round_legs = json.loads(round_legs)
+        except Exception:
+            round_legs = {}
+    if not isinstance(round_legs, dict):
+        round_legs = {}
+    return round_legs.get(round_type, 1)
 
 
 def _check_knockout_rules(qualifying_teams, round_legs, third_place_match, seeding="table"):
@@ -764,8 +773,9 @@ def record_knockout_score(match_id, home_goals, away_goals, home_pens=None, away
     tie = (KnockoutTie.objects.select_for_update()
            .select_related("stage", "home", "away", "winner").get(pk=match.tie_id))
 
-    if tie.stage.status == "setup":
-        raise ValueError("The bracket has not been generated yet.")
+    if tie.stage.status in ("setup", "planned"):
+        tie.stage.status = "ongoing"
+        tie.stage.save(update_fields=["status"])
 
     if home_goals is None:
         home_pens = away_pens = None
