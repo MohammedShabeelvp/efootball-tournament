@@ -10,10 +10,16 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
+
+import dj_database_url
+from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+load_dotenv(BASE_DIR / ".env")
 
 
 # Quick-start development settings - unsuitable for production
@@ -76,13 +82,29 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
+# Uses DATABASE_URL (e.g. Supabase Postgres in backend/.env or production env vars);
+# falls back to local SQLite when DATABASE_URL is not set.
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+
+if DATABASE_URL:
+    is_postgres = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+    is_local = any(host in DATABASE_URL for host in ("@localhost", "@127.0.0.1"))
+    DATABASES = {
+        "default": dj_database_url.parse(
+            DATABASE_URL,
+            conn_max_age=600,
+            conn_health_checks=True,
+            ssl_require=is_postgres and not is_local,
+        )
     }
-}
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": BASE_DIR / "db.sqlite3",
+        }
+    }
 
 
 # Password validation
@@ -144,24 +166,23 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {"login": "10/min"},
 }
 """
-Append this to the END of your settings.py (the file that holds INSTALLED_APPS, MIDDLEWARE, ...).
-
+Production overrides for Render.
 Everything sits inside `if os.environ.get("RENDER")`. Render sets that variable itself,
 so on your own computer none of this runs and local development works as before.
 
 Variables you provide on Render: SECRET_KEY, DATABASE_URL, CLOUDINARY_URL,
 DJANGO_SUPERUSER_USERNAME / _EMAIL / _PASSWORD.
 """
-import os
-from pathlib import Path
+
 
 if os.environ.get("RENDER"):
-    import dj_database_url
-
-    BASE_DIR = Path(__file__).resolve().parent.parent  # the folder that holds manage.py
-
     DEBUG = False
     SECRET_KEY = os.environ["SECRET_KEY"]
+
+    if not DATABASE_URL:
+        from django.core.exceptions import ImproperlyConfigured
+
+        raise ImproperlyConfigured("DATABASE_URL must be set when running on Render.")
 
     # Render tells us the site's address; ALLOWED_HOSTS / CSRF_TRUSTED_ORIGINS are
     # for a custom domain you add later (comma separated).
@@ -171,9 +192,6 @@ if os.environ.get("RENDER"):
     if _host:
         ALLOWED_HOSTS.append(_host)
         CSRF_TRUSTED_ORIGINS.append(f"https://{_host}")
-
-    # The database comes from the DATABASE_URL variable
-    DATABASES = {"default": dj_database_url.config(conn_max_age=600)}
 
     # Render's proxy ends HTTPS and forwards plain HTTP to us
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
