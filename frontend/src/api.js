@@ -222,6 +222,12 @@ export const api = {
       body: { is_active: isActive },
     }),
 
+  setTeamDisqualified: (teamId, isDisqualified) =>
+    request(`/teams/${teamId}/`, {
+      method: "PATCH",
+      body: { is_disqualified: isDisqualified },
+    }),
+
   // MATCH MANAGEMENT
 
   setScore: (matchId, homeGoals, awayGoals) =>

@@ -6,7 +6,12 @@ function TeamName({ team, tid, align, highlight }) {
     <span className={`flex min-w-0 items-center gap-2 ${align === "right" ? "flex-row-reverse text-right" : ""}`}>
       <TeamLogo team={team} size={26} />
       <span className="min-w-0">
-        <span className={`block truncate font-medium ${highlight ? "text-gold" : ""}`}>{team.club_name}</span>
+        <span className={`block truncate font-medium ${highlight ? "text-gold" : ""}`}>
+          {team.club_name}
+          {team.is_disqualified && (
+            <span className="ml-1.5 text-[10px] uppercase tracking-[0.14em] text-burgundy brightness-200">DQ</span>
+          )}
+        </span>
         <span className="block truncate text-xs text-smoke/50">{team.player_name}</span>
       </span>
     </span>

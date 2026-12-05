@@ -9,7 +9,7 @@ from PIL import Image
 from rest_framework.test import APIClient
 
 from .models import Match, Season, Team, Tournament, KnockoutStage, KnockoutTie, KnockoutMatch
-from .services import compute_standings, generate_fixtures, round_robin_pairs, setup_knockout
+from .services import compute_standings, create_season, end_season, generate_fixtures, plan_knockout, round_robin_pairs, setup_knockout
 
 
 class FixtureTests(TestCase):
@@ -326,3 +326,174 @@ class KnockoutManualAllocationTests(TestCase):
             self.c.patch(f"/api/knockout/matches/{match.id}/score/", {"home_goals": 1, "away_goals": 0}, format="json").status_code,
             403,
         )
+
+
+class DisqualificationTests(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.org = User.objects.create_user("org_dq", password="pw-Org-12345")
+        self.org.groups.add(Group.objects.get_or_create(name="Organizer")[0])
+
+        self.t = Tournament.objects.create(name="DQ Cup")
+        self.season = Season.objects.create(tournament=self.t, number=1)
+        self.teams = [
+            Team.objects.create(tournament=self.t, player_name=f"P{n}", club_name=f"C{n}")
+            for n in range(1, 5)
+        ]
+        self.season.teams.add(*self.teams)
+        generate_fixtures(self.season)
+        self.c = APIClient()
+        self.c.force_authenticate(self.org)
+
+    def test_disqualify_mid_season_walkovers_standings_and_knockout_exclusion(self):
+        dq_team = self.teams[0]
+        other = self.teams[1]
+
+        # Play one match for dq_team with a real score first (should be preserved)
+        played_match = self.season.matches.filter(
+            home__in=[dq_team, other], away__in=[dq_team, other]
+        ).first()
+        if played_match.home_id == dq_team.id:
+            played_match.home_goals, played_match.away_goals = 4, 0
+        else:
+            played_match.home_goals, played_match.away_goals = 0, 4
+        played_match.save()
+
+        # Disqualify dq_team via API while season is ongoing
+        res = self.c.patch(f"/api/teams/{dq_team.id}/", {"is_disqualified": True}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertTrue(res.json()["is_disqualified"])
+
+        # Played score is preserved
+        played_match.refresh_from_db()
+        self.assertEqual(played_match.status, "played")
+        self.assertEqual(played_match.home_goals + played_match.away_goals, 4)
+
+        # Remaining matches of dq_team are 3-0 walkovers for opponents
+        remaining = self.season.matches.exclude(pk=played_match.pk).filter(
+            home=dq_team
+        ) | self.season.matches.exclude(pk=played_match.pk).filter(away=dq_team)
+        self.assertEqual(remaining.count(), 2)
+        for m in remaining:
+            self.assertEqual(m.status, "played")
+            if m.home_id == dq_team.id:
+                self.assertEqual((m.home_goals, m.away_goals), (0, 3))
+            else:
+                self.assertEqual((m.home_goals, m.away_goals), (3, 0))
+
+        # Standings keep played stats, drop dq_team to last place
+        standings = compute_standings(self.season, include_logo=False)
+        self.assertEqual(standings[-1]["team_id"], dq_team.id)
+        self.assertTrue(standings[-1]["is_disqualified"])
+        self.assertEqual(standings[-1]["points"], 3)
+
+        # Finish remaining league matches and verify dq_team is excluded from knockouts
+        for m in self.season.matches.filter(status="scheduled"):
+            m.home_goals, m.away_goals = 1, 1
+            m.save()
+        end_season(self.season)
+
+        with self.assertRaises(ValueError):
+            setup_knockout(
+                self.season,
+                qualifying_teams=4,
+                round_legs={"semi_final": 1, "final": 1},
+            )
+
+        stage = setup_knockout(
+            self.season,
+            qualifying_teams=2,
+            round_legs={"final": 1},
+        )
+        entry_ids = set(stage.entries.values_list("team_id", flat=True))
+        self.assertNotIn(dq_team.id, entry_ids)
+
+        # Future season creation also excludes disqualified teams
+        next_season = create_season(self.t)
+        self.assertNotIn(dq_team, next_season.teams.all())
+
+    def test_disqualify_in_knockout_advances_opponent(self):
+        for m in self.season.matches.all():
+            m.home_goals, m.away_goals = 1, 0
+            m.save()
+        end_season(self.season)
+        stage = setup_knockout(
+            self.season,
+            qualifying_teams=4,
+            round_legs={"semi_final": 1, "final": 1},
+        )
+        semi = KnockoutTie.objects.filter(stage=stage, round_type="semi_final").first()
+        dq_team = semi.home
+        opponent = semi.away
+
+        res = self.c.patch(f"/api/teams/{dq_team.id}/", {"is_disqualified": True}, format="json")
+        self.assertEqual(res.status_code, 200, res.content)
+
+        semi.refresh_from_db()
+        self.assertEqual(semi.winner_id, opponent.id)
+        leg = semi.matches.first()
+        self.assertEqual(leg.status, "played")
+        self.assertEqual((leg.home_goals, leg.away_goals), (0, 3))
+
+        final_tie = KnockoutTie.objects.get(stage=stage, round_type="final")
+        self.assertIn(opponent.id, (final_tie.home_id, final_tie.away_id))
+
+        # Reinstate / undo disqualification restores the knockout tie and leg
+        res = self.c.patch(f"/api/teams/{dq_team.id}/", {"is_disqualified": False}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(res.json()["is_disqualified"])
+
+        semi.refresh_from_db()
+        self.assertIsNone(semi.winner_id)
+        leg.refresh_from_db()
+        self.assertEqual(leg.status, "scheduled")
+        self.assertIsNone(leg.home_goals)
+        self.assertIsNone(leg.away_goals)
+
+        final_tie.refresh_from_db()
+        self.assertIsNone(final_tie.home_id)
+        self.assertIsNone(final_tie.away_id)
+
+    def test_undo_disqualification_restores_walkover_matches_and_planned_knockout(self):
+        dq_team = self.teams[0]
+        other = self.teams[1]
+
+        # Plan a knockout before finishing the league
+        plan_knockout(self.season, qualifying_teams=2, round_legs={"final": 1})
+
+        # Play one real 4-0 result for dq_team, and finish all matches NOT involving dq_team
+        for m in self.season.matches.all():
+            if m.home_id == dq_team.id and m.away_id == other.id:
+                m.home_goals, m.away_goals = 4, 0
+                m.save()
+            elif m.away_id == dq_team.id and m.home_id == other.id:
+                m.home_goals, m.away_goals = 0, 4
+                m.save()
+            elif dq_team.id not in (m.home_id, m.away_id):
+                m.home_goals, m.away_goals = 1, 1
+                m.save()
+
+        # Disqualifying dq_team auto-awards its remaining 2 matches and finishes the season + builds knockout
+        res = self.c.patch(f"/api/teams/{dq_team.id}/", {"is_disqualified": True}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.season.refresh_from_db()
+        self.assertEqual(self.season.status, "finished")
+        self.assertEqual(self.season.knockout_stage.status, "ongoing")
+
+        # Undo disqualification restores the 2 walkover matches (leaving the real 4-0 intact) and reopens season
+        res = self.c.patch(f"/api/teams/{dq_team.id}/", {"is_disqualified": False}, format="json")
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(res.json()["is_disqualified"])
+
+        self.season.refresh_from_db()
+        self.assertEqual(self.season.status, "ongoing")
+        stage = KnockoutStage.objects.get(season=self.season)
+        self.assertEqual(stage.status, "planned")
+        self.assertEqual(stage.ties.count(), 0)
+
+        dq_matches = self.season.matches.filter(home=dq_team) | self.season.matches.filter(away=dq_team)
+        played = dq_matches.filter(status="played")
+        scheduled = dq_matches.filter(status="scheduled")
+        self.assertEqual(played.count(), 1)
+        self.assertEqual(played.first().home_goals + played.first().away_goals, 4)
+        self.assertEqual(scheduled.count(), 2)

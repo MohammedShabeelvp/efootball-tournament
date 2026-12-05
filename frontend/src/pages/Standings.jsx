@@ -21,12 +21,30 @@ export default function Standings() {
 
   const qualifiers = knockout.data?.qualifying_teams ?? 0;
   const started = rows.some((r) => r.played > 0);
+  const eligibleCount = rows.filter((r) => !r.is_disqualified).length;
+  const hasDisqualified = rows.some((r) => r.is_disqualified);
 
   const kind = (r) =>
-    r.position === 1 && started ? "leader" : r.position <= qualifiers ? "qualifier" : "none";
+    r.is_disqualified
+      ? "disqualified"
+      : r.position === 1 && started
+        ? "leader"
+        : r.position <= qualifiers
+          ? "qualifier"
+          : "none";
 
-  const ROW = { leader: "bg-gold/10", qualifier: "bg-burgundy/25", none: "" };
-  const EDGE = { leader: "border-gold text-gold", qualifier: "border-burgundy", none: "border-transparent" };
+  const ROW = {
+    leader: "bg-gold/10",
+    qualifier: "bg-burgundy/25",
+    disqualified: "bg-burgundy/10 opacity-65",
+    none: "",
+  };
+  const EDGE = {
+    leader: "border-gold text-gold",
+    qualifier: "border-burgundy",
+    disqualified: "border-burgundy/60 text-smoke/50",
+    none: "border-transparent",
+  };
 
   const th = "px-2 py-3 text-right font-medium";
   const hide = "hidden sm:table-cell";
@@ -52,19 +70,26 @@ export default function Standings() {
           <tbody>
             {rows.map((r) => {
               const k = kind(r);
-              const cutLine = qualifiers > 0 && r.position === qualifiers && qualifiers < rows.length;
+              const cutLine = qualifiers > 0 && r.position === qualifiers && qualifiers < eligibleCount;
               return (
                 <tr
                   key={r.team_id}
                   className={`border-t ${cutLine ? "border-b-2 border-b-gold/50" : ""} border-smoke/5 transition-colors hover:bg-smoke/5 ${ROW[k]}`}
                 >
-                  <td className={`border-l-4 px-3 py-3 font-display text-xl ${EDGE[k]}`}>{r.position}</td>
+                  <td className={`border-l-4 px-3 py-3 font-display text-xl ${EDGE[k]}`}>
+                    {r.is_disqualified ? "DQ" : r.position}
+                  </td>
                   <td className="py-3">
                     <Link to={`/t/${tid}/teams/${r.team_id}`} className="flex items-center gap-3 hover:text-gold">
                       <TeamLogo team={{ logo: r.logo, club_name: r.club_name }} size={28} />
                       <span className="min-w-0">
                         <span className={`block truncate font-medium ${k === "leader" ? "text-gold" : ""}`}>
                           {r.club_name}
+                          {r.is_disqualified && (
+                            <span className="ml-2 inline-block border border-burgundy bg-burgundy/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-smoke">
+                              DQ
+                            </span>
+                          )}
                         </span>
                         <span className="block truncate text-xs text-smoke/50">{r.player_name}</span>
                       </span>
@@ -95,6 +120,11 @@ export default function Standings() {
           </li>
         ) : (
           <li>Knockout places appear here once the knockout is created.</li>
+        )}
+        {hasDisqualified && (
+          <li className="flex items-center gap-2">
+            <span className="inline-block border border-burgundy bg-burgundy/40 px-1 py-0.2 text-[10px] font-semibold uppercase">DQ</span> Disqualified (excluded from knockouts)
+          </li>
         )}
       </ul>
     </>

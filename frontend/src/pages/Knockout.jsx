@@ -95,7 +95,8 @@ function TeamLine({ team, empty }) {
 // ---------- rules (before the league ends) and setup (after) ----------
 
 function SetupForm({ standings, busy, onSubmit, finished, initial, onCancel }) {
-  const available = Math.min(MAX_TEAMS, standings.length);
+  const eligible = useMemo(() => standings.filter((r) => !r.is_disqualified), [standings]);
+  const available = Math.min(MAX_TEAMS, eligible.length);
   const [qualifying, setQualifying] = useState(initial?.qualifying_teams ?? (Math.min(4, available) || 4));
   const [legs, setLegs] = useState(initial?.round_legs ?? {});
   const [third, setThird] = useState(initial?.third_place_match ?? false);
@@ -109,12 +110,12 @@ function SetupForm({ standings, busy, onSubmit, finished, initial, onCancel }) {
   const rounds = useMemo(() => (valid ? requiredRounds(count, thirdOn) : []), [count, valid, thirdOn]);
   const pairs = useMemo(() => (valid ? firstRoundPairs(count) : []), [count, valid]);
   const nameOf = (seed) => {
-    const r = standings[seed - 1];
+    const r = eligible[seed - 1];
     return r ? `${r.player_name} (${r.club_name})` : `Seed ${seed}`;
   };
   const chips = [2, 4, 8, 16, 32].filter((n) => n <= available);
 
-  if (available < 2) return <Empty>This season needs at least 2 teams first.</Empty>;
+  if (available < 2) return <Empty>This season needs at least 2 non-disqualified teams first.</Empty>;
 
   function submit(e) {
     e.preventDefault();
@@ -245,7 +246,7 @@ function PlannedPanel({ stage, seasonId, seasonFinished, canEdit, busy, onEdit, 
   const pct = matches.length ? Math.round((100 * played) / matches.length) : 0;
   const rows = table.data || [];
   const started = rows.some((r) => r.played > 0);
-  const top = rows.slice(0, stage.qualifying_teams);
+  const top = rows.filter((r) => !r.is_disqualified).slice(0, stage.qualifying_teams);
 
   return (
     <div className="space-y-4">

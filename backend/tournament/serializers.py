@@ -63,7 +63,7 @@ class TeamBriefSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Team
-        fields = ["id", "player_name", "club_name", "logo"]
+        fields = ["id", "player_name", "club_name", "logo", "is_disqualified"]
 
 
 class TeamSerializer(serializers.ModelSerializer):
@@ -82,6 +82,7 @@ class TeamSerializer(serializers.ModelSerializer):
             "logo",
             "lineup_image",
             "is_active",
+            "is_disqualified",
         ]
 
     def validate_is_active(self, value):
@@ -210,6 +211,7 @@ class TeamDetailSerializer(serializers.ModelSerializer):
             "logo",
             "lineup_image",
             "is_active",
+            "is_disqualified",
             "tournament",
             "stats",
             "form",

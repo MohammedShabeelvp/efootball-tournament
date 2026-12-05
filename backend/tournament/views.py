@@ -1,4 +1,5 @@
 from django.contrib.auth import authenticate
+from django.db import transaction
 from django.db.models import Prefetch, prefetch_related_objects
 from django.shortcuts import get_object_or_404
 from rest_framework import generics
@@ -28,6 +29,7 @@ from .services import (
     ResultsWouldBeLost,
     activate_planned_knockout,
     compute_standings,
+    disqualify_team,
     finish_league_if_complete,
     plan_knockout,
     rearrange_knockout,
@@ -39,6 +41,7 @@ from .services import (
     scrap_season,
     season_running,
     setup_knockout,
+    undo_disqualification,
 )
 
 
@@ -265,6 +268,7 @@ class TeamDetail(generics.RetrieveUpdateDestroyAPIView):
 
     def perform_update(self, serializer):
         team = serializer.instance  # already loaded: no second get_object()
+        was_disqualified = team.is_disqualified
         name = serializer.validated_data.get("player_name")
         if name and (
             Team.objects.filter(tournament_id=team.tournament_id, player_name__iexact=name)
@@ -272,7 +276,15 @@ class TeamDetail(generics.RetrieveUpdateDestroyAPIView):
             .exists()
         ):
             raise ValidationError({"player_name": "This player is already in the tournament."})
-        serializer.save()
+        try:
+            with transaction.atomic():
+                updated = serializer.save()
+                if not was_disqualified and updated.is_disqualified:
+                    disqualify_team(updated)
+                elif was_disqualified and not updated.is_disqualified:
+                    undo_disqualification(updated)
+        except ValueError as e:
+            raise ValidationError(str(e))
 
     def perform_destroy(self, instance):
         if instance.seasons.exists():

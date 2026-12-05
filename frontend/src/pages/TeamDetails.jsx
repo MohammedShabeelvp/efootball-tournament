@@ -33,9 +33,10 @@ export default function TeamDetails() {
             {team.club_name}
             {team.efootball_id ? ` · ID ${team.efootball_id}` : ""}
           </p>
-          <div className="mt-2">
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <StatusChip status={team.is_active ? "ongoing" : "finished"} />
-            <span className="ml-2 text-xs text-smoke/50">{team.is_active ? "Active" : "Inactive"}</span>
+            <span className="text-xs text-smoke/50">{team.is_active ? "Active" : "Inactive"}</span>
+            {team.is_disqualified && <StatusChip status="disqualified" />}
           </div>
         </div>
       </header>

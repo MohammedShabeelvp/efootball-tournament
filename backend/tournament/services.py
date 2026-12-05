@@ -12,6 +12,7 @@ from .models import (
     KnockoutTie,
     Match,
     Season,
+    Team,
 )
 
 MAX_KNOCKOUT_TEAMS = 64
@@ -75,10 +76,10 @@ def create_season(tournament):
 
     # Validate BEFORE writing anything
     team_ids = list(
-        tournament.teams.filter(is_active=True).values_list("id", flat=True)
+        tournament.teams.filter(is_active=True, is_disqualified=False).values_list("id", flat=True)
     )
     if len(team_ids) < 2:
-        raise ValueError("At least 2 active teams are required to create a season.")
+        raise ValueError("At least 2 active, non-disqualified teams are required to create a season.")
 
     last = tournament.seasons.aggregate(m=Max("number"))["m"] or 0
     season = Season.objects.create(
@@ -181,6 +182,152 @@ def generate_fixtures(season, double_round=False):
     return len(matches)
 
 
+@transaction.atomic
+def disqualify_team(team):
+    """
+    Mark a team as disqualified, award 3-0 walkovers to opponents in unplayed
+    matches of any ongoing season, and advance opponents in undecided knockout ties.
+    Stores a snapshot of auto-modified records so the disqualification can be undone.
+    """
+    team = Team.objects.select_for_update().get(pk=team.pk)
+    if not team.is_disqualified:
+        team.is_disqualified = True
+
+    league_match_ids = []
+    auto_finished_seasons = []
+    knockout_match_ids = []
+    knockout_tie_ids = []
+
+    ongoing_seasons = list(
+        Season.objects.select_for_update()
+        .filter(tournament_id=team.tournament_id, status="ongoing", teams=team)
+    )
+    for season in ongoing_seasons:
+        unplayed = (
+            season.matches.select_for_update()
+            .select_related("home", "away")
+            .filter(Q(home=team) | Q(away=team), status="scheduled")
+        )
+        for match in unplayed:
+            if match.home_id == team.id:
+                match.home_goals = 0
+                match.away_goals = 0 if match.away.is_disqualified else 3
+            else:
+                match.home_goals = 0 if match.home.is_disqualified else 3
+                match.away_goals = 0
+            match.save()
+            league_match_ids.append(match.id)
+
+        stage = finish_league_if_complete(season)
+        if stage is not None:
+            auto_finished_seasons.append(
+                {"season_id": season.id, "activated_stage_id": stage.id}
+            )
+
+    open_ties = list(
+        KnockoutTie.objects.select_for_update()
+        .select_related("stage", "home", "away")
+        .filter(
+            stage__season__tournament_id=team.tournament_id,
+            stage__status__in=("setup", "ongoing"),
+            winner__isnull=True,
+        )
+        .filter(Q(home=team) | Q(away=team))
+        .order_by("round_number", "tie_number")
+    )
+    for tie in open_ties:
+        opponent = tie.away if tie.home_id == team.id else tie.home
+        if opponent is None or opponent.is_disqualified:
+            continue
+        for leg in tie.matches.select_for_update().filter(status="scheduled"):
+            if leg.home_id == team.id:
+                leg.home_goals, leg.away_goals = 0, 3
+            else:
+                leg.home_goals, leg.away_goals = 3, 0
+            leg.save()
+            knockout_match_ids.append(leg.id)
+        _propagate(tie, opponent)
+        knockout_tie_ids.append(tie.id)
+
+    team.disqualification_snapshot = {
+        "league_match_ids": league_match_ids,
+        "auto_finished_seasons": auto_finished_seasons,
+        "knockout_match_ids": knockout_match_ids,
+        "knockout_tie_ids": knockout_tie_ids,
+    }
+    team.save(update_fields=["is_disqualified", "disqualification_snapshot"])
+
+
+@transaction.atomic
+def undo_disqualification(team):
+    """
+    Reinstate a disqualified team and restore any auto-walkover matches,
+    knockout ties, and auto-finished seasons recorded when it was disqualified.
+    """
+    team = Team.objects.select_for_update().get(pk=team.pk)
+    snapshot = team.disqualification_snapshot or {}
+
+    team.is_disqualified = False
+    team.disqualification_snapshot = None
+    team.save(update_fields=["is_disqualified", "disqualification_snapshot"])
+
+    for entry in snapshot.get("auto_finished_seasons", []):
+        stage_id = entry.get("activated_stage_id")
+        if stage_id:
+            stage = KnockoutStage.objects.select_for_update().filter(pk=stage_id).first()
+            if stage and stage.status != "planned":
+                if KnockoutMatch.objects.filter(tie__stage=stage, status="played").exists():
+                    raise ValueError(
+                        "Cannot undo disqualification: knockout matches have already been played."
+                    )
+                stage.ties.all().delete()
+                stage.entries.all().delete()
+                stage.champion = None
+                stage.status = "planned"
+                stage.save(update_fields=["champion", "status"])
+
+        season = Season.objects.select_for_update().filter(pk=entry["season_id"]).first()
+        if season and season.status == "finished":
+            season.status = "ongoing"
+            season.save(update_fields=["status"])
+
+    league_ids = snapshot.get("league_match_ids", [])
+    if league_ids:
+        for match in Match.objects.select_for_update().filter(pk__in=league_ids):
+            is_auto_walkover = match.status == "played" and (
+                (match.home_id == team.id and match.home_goals == 0 and match.away_goals in (0, 3))
+                or (match.away_id == team.id and match.away_goals == 0 and match.home_goals in (0, 3))
+            )
+            if is_auto_walkover:
+                match.home_goals = None
+                match.away_goals = None
+                match.save()
+
+    for tie_id in reversed(snapshot.get("knockout_tie_ids", [])):
+        tie = (
+            KnockoutTie.objects.select_for_update()
+            .select_related("stage", "home", "away")
+            .filter(pk=tie_id)
+            .first()
+        )
+        if tie:
+            _propagate(tie, None)
+
+    ko_match_ids = snapshot.get("knockout_match_ids", [])
+    if ko_match_ids:
+        for leg in KnockoutMatch.objects.select_for_update().filter(pk__in=ko_match_ids):
+            is_auto_walkover = leg.status == "played" and (
+                (leg.home_id == team.id and leg.home_goals == 0 and leg.away_goals == 3)
+                or (leg.away_id == team.id and leg.away_goals == 0 and leg.home_goals == 3)
+            )
+            if is_auto_walkover:
+                leg.home_goals = None
+                leg.away_goals = None
+                leg.home_pens = None
+                leg.away_pens = None
+                leg.save()
+
+
 # --------------------------------------------------
 # STANDINGS
 # --------------------------------------------------
@@ -191,6 +338,7 @@ def _blank(team, include_logo=True):
         "player_name": team.player_name,
         "club_name": team.club_name,
         "logo": team.logo.url if include_logo and team.logo else None,
+        "is_disqualified": team.is_disqualified,
         "played": 0,
         "won": 0,
         "drawn": 0,
@@ -242,7 +390,13 @@ def compute_standings(season, include_logo=True):
 
     rows = sorted(
         table.values(),
-        key=lambda r: (-r["points"], -r["gd"], -r["gf"], r["player_name"].lower()),
+        key=lambda r: (
+            r["is_disqualified"],
+            -r["points"],
+            -r["gd"],
+            -r["gf"],
+            r["player_name"].lower(),
+        ),
     )
     for position, row in enumerate(rows, start=1):
         row["position"] = position
@@ -374,8 +528,11 @@ def create_knockout_stage(season, qualifying_teams, round_legs, third_place_matc
         raise ValueError(f"{counts['unplayed']} league matches are still unfinished.")
 
     standings = compute_standings(season, include_logo=False)
-    if qualifying_teams > len(standings):
-        raise ValueError(f"Only {len(standings)} teams are available for qualification.")
+    eligible = [r for r in standings if not r["is_disqualified"]]
+    if qualifying_teams > len(eligible):
+        raise ValueError(
+            f"Only {len(eligible)} non-disqualified teams are available for qualification."
+        )
 
     stage = KnockoutStage.objects.create(
         season=season,
@@ -387,8 +544,8 @@ def create_knockout_stage(season, qualifying_teams, round_legs, third_place_matc
     )
 
     KnockoutEntry.objects.bulk_create([
-        KnockoutEntry(stage=stage, team_id=row["team_id"], seed=row["position"])
-        for row in standings[:qualifying_teams]
+        KnockoutEntry(stage=stage, team_id=row["team_id"], seed=seed)
+        for seed, row in enumerate(eligible[:qualifying_teams], start=1)
     ])
     return stage
 
@@ -450,9 +607,9 @@ def plan_knockout(season, qualifying_teams, round_legs, third_place_match=False,
 
     _check_knockout_rules(qualifying_teams, round_legs, third_place_match, seeding)
 
-    team_count = season.teams.count()
+    team_count = season.teams.filter(is_disqualified=False).count()
     if qualifying_teams > team_count:
-        raise ValueError(f"Only {team_count} teams are in this season.")
+        raise ValueError(f"Only {team_count} non-disqualified teams are in this season.")
 
     stage = KnockoutStage.objects.select_for_update().filter(season=season).first()
     if stage is None:
@@ -488,12 +645,15 @@ def activate_planned_knockout(season):
         raise ValueError("The league must be finished first.")
 
     standings = compute_standings(season, include_logo=False)
-    if stage.qualifying_teams > len(standings):
-        raise ValueError(f"Only {len(standings)} teams are available for qualification.")
+    eligible = [r for r in standings if not r["is_disqualified"]]
+    if stage.qualifying_teams > len(eligible):
+        raise ValueError(
+            f"Only {len(eligible)} non-disqualified teams are available for qualification."
+        )
 
     KnockoutEntry.objects.bulk_create([
-        KnockoutEntry(stage=stage, team_id=row["team_id"], seed=row["position"])
-        for row in standings[:stage.qualifying_teams]
+        KnockoutEntry(stage=stage, team_id=row["team_id"], seed=seed)
+        for seed, row in enumerate(eligible[:stage.qualifying_teams], start=1)
     ])
     stage.status = "setup"
     stage.save(update_fields=["status"])

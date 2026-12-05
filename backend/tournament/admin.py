@@ -1,5 +1,6 @@
 from django.contrib import admin
 from .models import Tournament, Team, Season, Match
+from .services import disqualify_team, undo_disqualification
 
 
 @admin.register(Tournament)
@@ -16,9 +17,20 @@ class TeamAdmin(admin.ModelAdmin):
         "club_name",
         "tournament",
         "is_active",
+        "is_disqualified",
     )
-    list_filter = ("tournament", "is_active")
+    list_filter = ("tournament", "is_active", "is_disqualified")
     search_fields = ("player_name", "club_name", "efootball_id")
+
+    def save_model(self, request, obj, form, change):
+        was_disqualified = (
+            change and Team.objects.filter(pk=obj.pk, is_disqualified=True).exists()
+        )
+        super().save_model(request, obj, form, change)
+        if obj.is_disqualified and not was_disqualified:
+            disqualify_team(obj)
+        elif not obj.is_disqualified and was_disqualified:
+            undo_disqualification(obj)
 
 
 @admin.register(Season)

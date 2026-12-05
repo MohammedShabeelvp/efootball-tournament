@@ -64,7 +64,7 @@ function TeamFields({ prefix, team }) {
   );
 }
 
-function TeamsPanel({ tid, seasonRunning }) {
+function TeamsPanel({ tid, seasonRunning, reloadTournament }) {
   const { data, loading, error, reload } = useApi(() => api.teams(tid), [tid]);
   const [notice, setNotice] = useState(null);
   const [adding, setAdding] = useState(false);
@@ -112,13 +112,14 @@ function TeamsPanel({ tid, seasonRunning }) {
     }
   }
 
-  async function act(id, fn, success) {
+  async function act(id, fn, success, action = null) {
     setBusyId(id);
     setNotice(null);
     try {
       await fn();
-      setNotice({ type: "ok", text: success });
+      setNotice({ type: "ok", text: success, action });
       reload();
+      reloadTournament?.();
     } catch (err) {
       setNotice({ type: "err", text: err.message });
     } finally {
@@ -172,7 +173,9 @@ function TeamsPanel({ tid, seasonRunning }) {
                     <span className="min-w-0">
                       <span className="block truncate font-medium">{t.player_name}</span>
                       <span className="block truncate text-xs text-smoke/50">
-                        {t.club_name}{t.is_active ? "" : " · inactive"}
+                        {t.club_name}
+                        {t.is_active ? "" : " · inactive"}
+                        {t.is_disqualified ? " · disqualified" : ""}
                       </span>
                     </span>
                   </Link>
@@ -188,6 +191,44 @@ function TeamsPanel({ tid, seasonRunning }) {
                     >
                       {t.is_active ? "Deactivate" : "Activate"}
                     </Btn>
+                    {t.is_disqualified ? (
+                      <Btn
+                        size="sm" variant="ghost" loading={busyId === t.id}
+                        onClick={() =>
+                          act(
+                            t.id,
+                            () => api.setTeamDisqualified(t.id, false),
+                            `${t.player_name}'s disqualification was undone.`
+                          )
+                        }
+                      >
+                        Undo disqualification
+                      </Btn>
+                    ) : (
+                      <ConfirmButton
+                        variant="ghost"
+                        confirmText="Yes, disqualify"
+                        busy={busyId === t.id}
+                        onConfirm={() =>
+                          act(
+                            t.id,
+                            () => api.setTeamDisqualified(t.id, true),
+                            `${t.player_name} disqualified. Unplayed matches awarded 3–0 to opponents.`,
+                            {
+                              label: "Undo",
+                              onClick: () =>
+                                act(
+                                  t.id,
+                                  () => api.setTeamDisqualified(t.id, false),
+                                  `${t.player_name}'s disqualification was undone.`
+                                ),
+                            }
+                          )
+                        }
+                      >
+                        Disqualify
+                      </ConfirmButton>
+                    )}
                     <ConfirmButton busy={busyId === t.id} onConfirm={() => act(t.id, () => api.deleteTeam(t.id), "Team removed.")}>
                       Remove
                     </ConfirmButton>
@@ -496,7 +537,7 @@ export default function Manage() {
 
   return (
     <div className="space-y-6">
-      <TeamsPanel tid={tid} seasonRunning={tournament.season_running} />
+      <TeamsPanel tid={tid} seasonRunning={tournament.season_running} reloadTournament={reloadTournament} />
       <SeasonsPanel tid={tid} reloadTournament={reloadTournament} />
       <TournamentPanel tournament={tournament} reloadTournament={reloadTournament} />
     </div>

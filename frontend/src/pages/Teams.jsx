@@ -18,7 +18,14 @@ export default function Teams() {
           <div className="min-w-0">
             <div className="truncate font-display text-2xl leading-tight">{t.player_name}</div>
             <div className="truncate text-sm text-smoke/60">{t.club_name}</div>
-            {!t.is_active && <div className="eyebrow mt-1 text-smoke/50!">Inactive</div>}
+            <div className="mt-1 flex flex-wrap gap-2">
+              {!t.is_active && <span className="eyebrow text-smoke/50!">Inactive</span>}
+              {t.is_disqualified && (
+                <span className="inline-block border border-burgundy bg-burgundy/40 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-smoke">
+                  Disqualified
+                </span>
+              )}
+            </div>
           </div>
         </Link>
       ))}

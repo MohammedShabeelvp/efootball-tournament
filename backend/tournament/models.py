@@ -64,6 +64,8 @@ class Team(models.Model):
     logo = models.ImageField(upload_to="logos/", blank=True)
     lineup_image = models.ImageField(upload_to="lineups/", blank=True)
     is_active = models.BooleanField(default=True)
+    is_disqualified = models.BooleanField(default=False)
+    disqualification_snapshot = models.JSONField(null=True, blank=True)
 
     class Meta:
         ordering = ["player_name"]

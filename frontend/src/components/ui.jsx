@@ -23,11 +23,16 @@ export function Notice({ notice }) {
   return (
     <div
       role={ok ? "status" : "alert"}
-      className={`mb-4 border px-4 py-3 text-sm ${
+      className={`mb-4 flex flex-wrap items-center justify-between gap-3 border px-4 py-3 text-sm ${
         ok ? "border-gold/50 bg-gold/10 text-gold" : "border-burgundy bg-burgundy/25 text-smoke"
       }`}
     >
-      {notice.text}
+      <span>{notice.text}</span>
+      {notice.action && (
+        <Btn size="sm" variant="ghost" onClick={notice.action.onClick}>
+          {notice.action.label}
+        </Btn>
+      )}
     </div>
   );
 }
@@ -56,7 +61,7 @@ export function Btn({ variant = "primary", size = "md", loading = false, classNa
 }
 
 /** Two-step destructive button: click, then confirm. */
-export function ConfirmButton({ children, confirmText = "Yes, remove", onConfirm, busy = false }) {
+export function ConfirmButton({ children, confirmText = "Yes, remove", variant = "danger", onConfirm, busy = false }) {
   const [asking, setAsking] = useState(false);
 
   async function confirm() {
@@ -69,7 +74,7 @@ export function ConfirmButton({ children, confirmText = "Yes, remove", onConfirm
 
   if (!asking) {
     return (
-      <Btn variant="danger" size="sm" onClick={() => setAsking(true)}>
+      <Btn variant={variant} size="sm" onClick={() => setAsking(true)}>
         {children}
       </Btn>
     );
@@ -93,6 +98,7 @@ const CHIP = {
   finished: "border border-smoke/30 text-smoke/70",
   draft: "border border-smoke/30 text-smoke/70",
   setup: "border border-gold/60 text-gold",
+  disqualified: "border border-burgundy bg-burgundy/40 text-smoke",
 };
 
 export function StatusChip({ status }) {
